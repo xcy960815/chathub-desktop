@@ -22,6 +22,15 @@ pub const GEMINI_URL: &str = "https://gemini.google.com/app";
 pub const QWEN_URL: &str = "https://www.qianwen.com/chat";
 pub const DOUBAO_URL: &str = "https://www.doubao.com/chat/";
 
+const ALL_MODELS: [&str; 6] = [
+    CHATGPT_MODEL_ID,
+    DEEPSEEK_MODEL_ID,
+    GROK_MODEL_ID,
+    GEMINI_MODEL_ID,
+    QWEN_MODEL_ID,
+    DOUBAO_MODEL_ID,
+];
+
 pub fn default_url_for_model(model: &str) -> &'static str {
     match normalize_model_id(model) {
         DEEPSEEK_MODEL_ID => DEEPSEEK_URL,
@@ -69,15 +78,19 @@ impl ModelUrls {
         }
     }
 
-    pub fn set(&mut self, model: &str, url: String) {
+    fn field_mut(&mut self, model: &str) -> &mut String {
         match normalize_model_id(model) {
-            DEEPSEEK_MODEL_ID => self.deepseek = url,
-            GROK_MODEL_ID => self.grok = url,
-            GEMINI_MODEL_ID => self.gemini = url,
-            QWEN_MODEL_ID => self.qwen = url,
-            DOUBAO_MODEL_ID => self.doubao = url,
-            _ => self.chatgpt = url,
+            DEEPSEEK_MODEL_ID => &mut self.deepseek,
+            GROK_MODEL_ID => &mut self.grok,
+            GEMINI_MODEL_ID => &mut self.gemini,
+            QWEN_MODEL_ID => &mut self.qwen,
+            DOUBAO_MODEL_ID => &mut self.doubao,
+            _ => &mut self.chatgpt,
         }
+    }
+
+    pub fn set(&mut self, model: &str, url: String) {
+        *self.field_mut(model) = url;
     }
 }
 
@@ -153,13 +166,7 @@ impl Default for AppSettings {
 impl AppSettings {
     pub fn current_url(&self) -> String {
         let model = normalize_model_id(&self.model);
-        let stored = self.urls.get(model);
-
-        if is_persistable_model_url(stored) {
-            stored.trim().to_string()
-        } else {
-            default_url_for_model(model).to_string()
-        }
+        normalized_model_url(self.urls.get(model), model)
     }
 
     pub fn set_model(&mut self, model: &str) {
@@ -167,34 +174,26 @@ impl AppSettings {
     }
 
     pub fn set_current_url(&mut self, url: String) -> bool {
-        let Some(url) = trim_non_empty(&url) else {
+        let Some(url) = trim_non_empty(&url).filter(|u| is_persistable_model_url(u)) else {
             return false;
         };
 
-        if !is_persistable_model_url(&url) {
-            return false;
-        }
-
-        let current_model = self.model.clone();
-        self.urls.set(&current_model, url);
+        self.urls.set(&self.model, url);
         true
     }
 
     fn sanitize(&mut self) -> bool {
         let mut changed = false;
-        let normalized_model = normalize_model_id(&self.model).to_string();
+        let normalized_model = normalize_model_id(&self.model);
 
         if self.model != normalized_model {
-            self.model = normalized_model;
+            self.model = normalized_model.to_string();
             changed = true;
         }
 
-        changed |= repair_model_url(&mut self.urls.chatgpt, CHATGPT_MODEL_ID);
-        changed |= repair_model_url(&mut self.urls.deepseek, DEEPSEEK_MODEL_ID);
-        changed |= repair_model_url(&mut self.urls.grok, GROK_MODEL_ID);
-        changed |= repair_model_url(&mut self.urls.gemini, GEMINI_MODEL_ID);
-        changed |= repair_model_url(&mut self.urls.qwen, QWEN_MODEL_ID);
-        changed |= repair_model_url(&mut self.urls.doubao, DOUBAO_MODEL_ID);
+        for model in ALL_MODELS {
+            changed |= repair_model_url(self.urls.field_mut(model), model);
+        }
 
         changed
     }
@@ -207,26 +206,24 @@ pub fn normalize_model_id(raw: &str) -> &'static str {
         GEMINI_MODEL_ID => GEMINI_MODEL_ID,
         QWEN_MODEL_ID => QWEN_MODEL_ID,
         DOUBAO_MODEL_ID => DOUBAO_MODEL_ID,
-        "chatgpt" | "chatgpt.com" | "chatgpt_url" => CHATGPT_MODEL_ID,
         _ => CHATGPT_MODEL_ID,
     }
 }
 
 pub fn infer_model_from_url(url: &str) -> &'static str {
     let lowered = url.to_ascii_lowercase();
-    if lowered.contains("deepseek.com") {
-        DEEPSEEK_MODEL_ID
-    } else if lowered.contains("grok.com") {
-        GROK_MODEL_ID
-    } else if lowered.contains("gemini.google.com") {
-        GEMINI_MODEL_ID
-    } else if lowered.contains("qianwen.com") {
-        QWEN_MODEL_ID
-    } else if lowered.contains("doubao.com") {
-        DOUBAO_MODEL_ID
-    } else {
-        CHATGPT_MODEL_ID
-    }
+    const HOST_MODELS: [(&str, &str); 5] = [
+        ("deepseek.com", DEEPSEEK_MODEL_ID),
+        ("grok.com", GROK_MODEL_ID),
+        ("gemini.google.com", GEMINI_MODEL_ID),
+        ("qianwen.com", QWEN_MODEL_ID),
+        ("doubao.com", DOUBAO_MODEL_ID),
+    ];
+
+    HOST_MODELS
+        .iter()
+        .find_map(|(host, model)| lowered.contains(host).then_some(*model))
+        .unwrap_or(CHATGPT_MODEL_ID)
 }
 
 fn is_persistable_model_url(raw: &str) -> bool {
@@ -262,37 +259,28 @@ fn is_persistable_model_url(raw: &str) -> bool {
 }
 
 fn is_transient_provider_url(host: &str, path: &str) -> bool {
-    if host == "challenges.cloudflare.com" || path.starts_with("/cdn-cgi/challenge-platform") {
-        return true;
-    }
-
-    if host == "gemini.google.com" && path.starts_with("/_/") {
-        return true;
-    }
-
-    if host == "accounts.google.com" || host == "ogs.google.com" {
-        return true;
-    }
-
-    if (host == "chatgpt.com"
+    let is_openai = host == "chatgpt.com"
         || host.ends_with(".chatgpt.com")
         || host == "openai.com"
-        || host.ends_with(".openai.com"))
-        && path.starts_with("/auth")
-    {
-        return true;
-    }
+        || host.ends_with(".openai.com");
 
-    false
+    host == "challenges.cloudflare.com"
+        || path.starts_with("/cdn-cgi/challenge-platform")
+        || (host == "gemini.google.com" && path.starts_with("/_/"))
+        || matches!(host, "accounts.google.com" | "ogs.google.com")
+        || (is_openai && path.starts_with("/auth"))
 }
 
-fn repair_model_url(value: &mut String, model: &str) -> bool {
-    let normalized = if is_persistable_model_url(value) {
+fn normalized_model_url(value: &str, model: &str) -> String {
+    if is_persistable_model_url(value) {
         value.trim().to_string()
     } else {
         default_url_for_model(model).to_string()
-    };
+    }
+}
 
+fn repair_model_url(value: &mut String, model: &str) -> bool {
+    let normalized = normalized_model_url(value, model);
     if *value == normalized {
         return false;
     }
@@ -303,70 +291,38 @@ fn repair_model_url(value: &mut String, model: &str) -> bool {
 
 fn trim_non_empty(value: &str) -> Option<String> {
     let trimmed = value.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 fn dedupe_history(values: Vec<String>) -> Vec<String> {
     let mut deduped = Vec::new();
-
-    for value in values {
-        if let Some(value) = trim_non_empty(&value) {
-            if deduped.iter().any(|existing| existing == &value) {
-                continue;
-            }
-
+    for value in values.into_iter().filter_map(|v| trim_non_empty(&v)) {
+        if !deduped.contains(&value) {
             deduped.push(value);
             if deduped.len() >= HISTORY_LIMIT {
                 break;
             }
         }
     }
-
     deduped
 }
 
 fn legacy_settings_path() -> Option<PathBuf> {
-    // 每个平台只有一个 cfg 块参与编译，作为函数返回值
-    #[cfg(target_os = "macos")]
-    {
-        let home = env::var_os("HOME")?;
-        Some(
-            PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("chathub-desktop")
-                .join("config")
-                .join("settings.json"),
-        )
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let app_data = env::var_os("APPDATA")?;
-        Some(
-            PathBuf::from(app_data)
-                .join("chathub-desktop")
-                .join("config")
-                .join("settings.json"),
-        )
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let base = env::var_os("XDG_CONFIG_HOME")
+    let base = if cfg!(target_os = "macos") {
+        PathBuf::from(env::var_os("HOME")?).join("Library/Application Support")
+    } else if cfg!(target_os = "windows") {
+        PathBuf::from(env::var_os("APPDATA")?)
+    } else {
+        env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?
+    };
 
-        Some(
-            base.join("chathub-desktop")
-                .join("config")
-                .join("settings.json"),
-        )
-    }
+    Some(
+        base.join("chathub-desktop")
+            .join("config")
+            .join("settings.json"),
+    )
 }
 
 fn load_legacy_app_settings() -> Option<LegacyAppSettings> {
@@ -384,23 +340,17 @@ fn normalize_legacy_proxy(proxy: &str) -> Option<String> {
 }
 
 fn apply_legacy_urls(settings: &mut AppSettings, urls: LegacyModelUrls) {
-    if let Some(url) = urls.chatgpt.and_then(|value| trim_non_empty(&value)) {
-        settings.urls.chatgpt = url;
-    }
-    if let Some(url) = urls.deepseek.and_then(|value| trim_non_empty(&value)) {
-        settings.urls.deepseek = url;
-    }
-    if let Some(url) = urls.grok.and_then(|value| trim_non_empty(&value)) {
-        settings.urls.grok = url;
-    }
-    if let Some(url) = urls.gemini.and_then(|value| trim_non_empty(&value)) {
-        settings.urls.gemini = url;
-    }
-    if let Some(url) = urls.qwen.and_then(|value| trim_non_empty(&value)) {
-        settings.urls.qwen = url;
-    }
-    if let Some(url) = urls.doubao.and_then(|value| trim_non_empty(&value)) {
-        settings.urls.doubao = url;
+    for (target, raw) in [
+        (&mut settings.urls.chatgpt, urls.chatgpt),
+        (&mut settings.urls.deepseek, urls.deepseek),
+        (&mut settings.urls.grok, urls.grok),
+        (&mut settings.urls.gemini, urls.gemini),
+        (&mut settings.urls.qwen, urls.qwen),
+        (&mut settings.urls.doubao, urls.doubao),
+    ] {
+        if let Some(url) = raw.as_deref().and_then(trim_non_empty) {
+            *target = url;
+        }
     }
 }
 
@@ -413,10 +363,7 @@ fn apply_legacy_settings(settings: &mut AppSettings, legacy: LegacyAppSettings) 
         settings.model = normalize_model_id(model).to_string();
     }
 
-    if let Some(shortcut) = legacy
-        .toggle_shortcut
-        .and_then(|value| trim_non_empty(&value))
-    {
+    if let Some(shortcut) = legacy.toggle_shortcut.as_deref().and_then(trim_non_empty) {
         settings.toggle_shortcut = shortcut;
     }
 
@@ -455,14 +402,19 @@ fn apply_legacy_settings(settings: &mut AppSettings, legacy: LegacyAppSettings) 
     }
 }
 
+fn default_or_legacy_settings() -> AppSettings {
+    let mut settings = AppSettings::default();
+    if let Some(legacy_settings) = load_legacy_app_settings() {
+        apply_legacy_settings(&mut settings, legacy_settings);
+    }
+    settings
+}
+
 pub fn load_app_settings(app: &AppHandle) -> AppSettings {
     // store 打开失败时退回默认配置，避免托盘/窗口初始化直接崩溃
     let Ok(store) = app.store(SETTINGS_FILENAME) else {
         log::error!("打开设置存储失败，使用默认/旧版配置");
-        let mut settings = AppSettings::default();
-        if let Some(legacy_settings) = load_legacy_app_settings() {
-            apply_legacy_settings(&mut settings, legacy_settings);
-        }
+        let mut settings = default_or_legacy_settings();
         settings.sanitize();
         return settings;
     };
@@ -476,37 +428,22 @@ pub fn load_app_settings(app: &AppHandle) -> AppSettings {
         }
     }
 
-    let mut settings = AppSettings::default();
+    let mut settings = default_or_legacy_settings();
+    let store_str = |key: &str| store.get(key).and_then(|v| v.as_str().map(str::to_string));
 
-    if let Some(legacy_settings) = load_legacy_app_settings() {
-        apply_legacy_settings(&mut settings, legacy_settings);
-    }
-
-    if let Some(language) = store
-        .get("language")
-        .and_then(|value| value.as_str().map(str::to_string))
-    {
+    if let Some(language) = store_str("language") {
         settings.menu_language = language;
     }
 
-    if let Some(shortcut) = store
-        .get("shortcut")
-        .and_then(|value| value.as_str().map(str::to_string))
-    {
+    if let Some(shortcut) = store_str("shortcut") {
         settings.toggle_shortcut = shortcut;
     }
 
-    if let Some(proxy) = store
-        .get("proxy")
-        .and_then(|value| value.as_str().map(str::to_string))
-    {
+    if let Some(proxy) = store_str("proxy") {
         settings.proxy = Some(proxy);
     }
 
-    if let Some(last_url) = store
-        .get("last_url")
-        .and_then(|value| value.as_str().map(str::to_string))
-    {
+    if let Some(last_url) = store_str("last_url") {
         let model = infer_model_from_url(&last_url);
         settings.model = model.to_string();
         settings.urls.set(model, last_url);

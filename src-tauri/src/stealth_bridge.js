@@ -18,41 +18,50 @@
   window.__CHATHUB_STEALTH__ = true
 
   /** 伪装目标 UA；优先使用 Rust 侧注入的同源 UA，保证 HTTP 头与 JS 指纹一致 */
-  const USER_AGENT =
+  const injectedUserAgent =
     window.__CHATHUB_USER_AGENT__ ||
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 
-  const CHROME_MAJOR = (() => {
-    const match = USER_AGENT.match(/Chrome\/(\d+)/)
-    return match ? match[1] : '131'
-  })()
-
-  /** Chrome 实际上报的 brands 列表（含 GREASE 占位品牌），版本号跟随 UA */
-  const BRANDS = [
-    { brand: 'Not_A Brand', version: '24' },
-    { brand: 'Chromium', version: CHROME_MAJOR },
-    { brand: 'Google Chrome', version: CHROME_MAJOR }
-  ]
-
-  const GOOGLE_HOST_PATTERN = /(^|\.)google\.com$/
-  const OPENAI_HOST_PATTERN = /(^|\.)chatgpt\.com$|(^|\.)openai\.com$/
-  const CLOUDFLARE_HOST_PATTERN = /(^|\.)cloudflare\.com$/
-
   /**
-   * OpenAI / Cloudflare 域名整体跳过伪装：
-   * Turnstile 会检测脚本环境被篡改的痕迹，注入反而导致人机验证失败
+   * 应用全部指纹补丁（幂等，同一世界内重复调用直接返回）。
+   * 必须保持完全自包含、不引用外层闭包变量，因为 injectIntoPageContext()
+   * 会通过 toString() 把函数体序列化到页面主世界独立执行。
    */
-  const shouldSkipStealth = () => {
-    const hostname = String(location.hostname || '')
-    return OPENAI_HOST_PATTERN.test(hostname) || CLOUDFLARE_HOST_PATTERN.test(hostname)
-  }
-
-  /**
-   * 应用全部指纹补丁（幂等，同一世界内重复调用直接返回）
-   */
-  const runStealthPatches = () => {
+  const runStealthPatches = (customUserAgent) => {
     if (window.__CHATHUB_STEALTH_PATCHED__) {
       return
+    }
+
+    const USER_AGENT =
+      customUserAgent ||
+      window.__CHATHUB_USER_AGENT__ ||
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+
+    const CHROME_MAJOR = (() => {
+      const match = USER_AGENT.match(/Chrome\/(\d+)/)
+      return match ? match[1] : '131'
+    })()
+
+    /** Chrome 实际上报的 brands 列表（含 GREASE 占位品牌），版本号跟随 UA */
+    const BRANDS = [
+      { brand: 'Not_A Brand', version: '24' },
+      { brand: 'Chromium', version: CHROME_MAJOR },
+      { brand: 'Google Chrome', version: CHROME_MAJOR }
+    ]
+
+    const GOOGLE_HOST_PATTERN = /(^|\.)google\.com$/
+    const OPENAI_HOST_PATTERN = /(^|\.)chatgpt\.com$|(^|\.)openai\.com$/
+    const CLOUDFLARE_HOST_PATTERN = /(^|\.)cloudflare\.com$/
+
+    /**
+     * OpenAI / Cloudflare 域名整体跳过伪装：
+     * Turnstile 会检测脚本环境被篡改的痕迹，注入反而导致人机验证失败
+     */
+    const shouldSkipStealth = () => {
+      const currentHostname = String(location.hostname || '')
+      return (
+        OPENAI_HOST_PATTERN.test(currentHostname) || CLOUDFLARE_HOST_PATTERN.test(currentHostname)
+      )
     }
 
     if (shouldSkipStealth()) {
@@ -68,30 +77,37 @@
     const isOpenAISurface = OPENAI_HOST_PATTERN.test(hostname)
 
     /**
-     * 以 defineProperty 写入只读值；属性不可配置时静默失败
+     * 安全调用 Object.defineProperty；原生属性不可配置时可能抛 TypeError，静默跳过以继续后续补丁
      */
-    const defineValue = (target, key, value) => {
+    const defineProp = (target, key, descriptor) => {
       try {
-        Object.defineProperty(target, key, {
-          configurable: true,
-          enumerable: true,
-          writable: false,
-          value
-        })
-      } catch (_) {}
+        Object.defineProperty(target, key, descriptor)
+      } catch {
+        // 原生属性为 non-configurable 时 defineProperty 会抛 TypeError
+      }
     }
 
     /**
-     * 以 defineProperty 写入 getter；属性不可配置时静默失败
+     * 以 defineProperty 写入只读值
+     */
+    const defineValue = (target, key, value) => {
+      defineProp(target, key, {
+        configurable: true,
+        enumerable: true,
+        writable: false,
+        value
+      })
+    }
+
+    /**
+     * 以 defineProperty 写入 getter
      */
     const defineGetter = (target, key, getter) => {
-      try {
-        Object.defineProperty(target, key, {
-          configurable: true,
-          enumerable: true,
-          get: getter
-        })
-      } catch (_) {}
+      defineProp(target, key, {
+        configurable: true,
+        enumerable: true,
+        get: getter
+      })
     }
 
     /**
@@ -101,30 +117,19 @@
      * @returns 传入的函数本身，便于链式定义
      */
     const markNative = (fn, name) => {
-      try {
-        Object.defineProperty(fn, 'name', {
-          configurable: true,
-          value: name
-        })
-      } catch (_) {}
-
-      try {
-        Object.defineProperty(fn, 'toString', {
-          configurable: true,
-          value: () => `function ${name}() { [native code] }`
-        })
-      } catch (_) {}
+      defineProp(fn, 'name', {
+        configurable: true,
+        value: name
+      })
+      defineProp(fn, 'toString', {
+        configurable: true,
+        value: () => `function ${name}() { [native code] }`
+      })
 
       return fn
     }
 
-    const navigatorProto = (() => {
-      try {
-        return Object.getPrototypeOf(navigator)
-      } catch (_) {
-        return null
-      }
-    })()
+    const navigatorProto = Object.getPrototypeOf(navigator)
 
     /**
      * 同时修补 navigator 原型与实例上的同名属性
@@ -318,22 +323,20 @@
      * @param Ctor - WebGLRenderingContext 或 WebGL2RenderingContext
      */
     const patchWebGL = (Ctor) => {
-      try {
-        if (!Ctor || !Ctor.prototype || !Ctor.prototype.getParameter) {
-          return
-        }
+      if (!Ctor || !Ctor.prototype || !Ctor.prototype.getParameter) {
+        return
+      }
 
-        const originalGetParameter = Ctor.prototype.getParameter
-        Ctor.prototype.getParameter = markNative(function (parameter) {
-          if (parameter === 37445) {
-            return 'Intel Inc.'
-          }
-          if (parameter === 37446) {
-            return 'Intel(R) Iris(R) Plus Graphics 640'
-          }
-          return originalGetParameter.call(this, parameter)
-        }, 'getParameter')
-      } catch (_) {}
+      const originalGetParameter = Ctor.prototype.getParameter
+      Ctor.prototype.getParameter = markNative(function (parameter) {
+        if (parameter === 37445) {
+          return 'Intel Inc.'
+        }
+        if (parameter === 37446) {
+          return 'Intel(R) Iris(R) Plus Graphics 640'
+        }
+        return originalGetParameter.call(this, parameter)
+      }, 'getParameter')
     }
 
     /**
@@ -341,37 +344,35 @@
      * 视觉不可察觉但足以破坏精确指纹匹配
      */
     const patchCanvas = () => {
-      try {
-        const originalToDataURL = HTMLCanvasElement.prototype.toDataURL
-        const originalGetImageData = CanvasRenderingContext2D.prototype.getImageData
+      const originalToDataURL = HTMLCanvasElement.prototype.toDataURL
+      const originalGetImageData = CanvasRenderingContext2D.prototype.getImageData
 
-        CanvasRenderingContext2D.prototype.getImageData = markNative(function (...args) {
-          const imageData = originalGetImageData.apply(this, args)
-          try {
-            if (imageData && imageData.data && imageData.data.length > 0) {
+      CanvasRenderingContext2D.prototype.getImageData = markNative(function (...args) {
+        const imageData = originalGetImageData.apply(this, args)
+        if (imageData && imageData.data && imageData.data.length > 0) {
+          imageData.data[0] = imageData.data[0] ^ 1
+        }
+        return imageData
+      }, 'getImageData')
+
+      HTMLCanvasElement.prototype.toDataURL = markNative(function (...args) {
+        try {
+          const context = this.getContext('2d')
+          if (context) {
+            const { width, height } = this
+            if (width && height) {
+              // 翻转首像素最低有效位改变指纹，视觉上不可察觉；
+              // 使用未包装的 getImageData 避免噪声被二次翻转抵消
+              const imageData = originalGetImageData.call(context, 0, 0, width, height)
               imageData.data[0] = imageData.data[0] ^ 1
+              context.putImageData(imageData, 0, 0)
             }
-          } catch (_) {}
-          return imageData
-        }, 'getImageData')
-
-        HTMLCanvasElement.prototype.toDataURL = markNative(function (...args) {
-          try {
-            const context = this.getContext('2d')
-            if (context) {
-              const { width, height } = this
-              if (width && height) {
-                // 翻转首像素最低有效位改变指纹，视觉上不可察觉；
-                // 使用未包装的 getImageData 避免噪声被二次翻转抵消
-                const imageData = originalGetImageData.call(context, 0, 0, width, height)
-                imageData.data[0] = imageData.data[0] ^ 1
-                context.putImageData(imageData, 0, 0)
-              }
-            }
-          } catch (_) {}
-          return originalToDataURL.apply(this, args)
-        }, 'toDataURL')
-      } catch (_) {}
+          }
+        } catch {
+          // 跨域污染的 canvas 调用 getImageData 会抛 SecurityError，跳过加噪并交由原始 toDataURL 处理
+        }
+        return originalToDataURL.apply(this, args)
+      }, 'toDataURL')
     }
 
     /**
@@ -379,55 +380,53 @@
      * 防止通过本地地址反推真实网络环境
      */
     const patchWebRTC = () => {
-      try {
-        const OriginalRTCPeerConnection = window.RTCPeerConnection
-        if (!OriginalRTCPeerConnection) {
-          return
-        }
+      const OriginalRTCPeerConnection = window.RTCPeerConnection
+      if (!OriginalRTCPeerConnection) {
+        return
+      }
 
-        const sanitizeSdp = (sdp) => {
-          if (typeof sdp !== 'string') {
-            return sdp
-          }
-
+      const sanitizeSdp = (sdp) => {
+        if (typeof sdp !== 'string') {
           return sdp
-            .split('\n')
-            .filter((line) => {
-              if (line.startsWith('a=candidate:') && line.includes(' typ host ')) {
-                return false
-              }
-              return true
-            })
-            .join('\n')
         }
 
-        const wrapPeerConnection = markNative(function (...args) {
-          const pc = new OriginalRTCPeerConnection(...args)
-          const originalCreateOffer = pc.createOffer.bind(pc)
-          const originalCreateAnswer = pc.createAnswer.bind(pc)
-
-          pc.createOffer = markNative(async (...offerArgs) => {
-            const offer = await originalCreateOffer(...offerArgs)
-            return {
-              ...offer,
-              sdp: sanitizeSdp(offer.sdp)
+        return sdp
+          .split('\n')
+          .filter((line) => {
+            if (line.startsWith('a=candidate:') && line.includes(' typ host ')) {
+              return false
             }
-          }, 'createOffer')
+            return true
+          })
+          .join('\n')
+      }
 
-          pc.createAnswer = markNative(async (...answerArgs) => {
-            const answer = await originalCreateAnswer(...answerArgs)
-            return {
-              ...answer,
-              sdp: sanitizeSdp(answer.sdp)
-            }
-          }, 'createAnswer')
+      const wrapPeerConnection = markNative(function (...args) {
+        const pc = new OriginalRTCPeerConnection(...args)
+        const originalCreateOffer = pc.createOffer.bind(pc)
+        const originalCreateAnswer = pc.createAnswer.bind(pc)
 
-          return pc
-        }, 'RTCPeerConnection')
+        pc.createOffer = markNative(async (...offerArgs) => {
+          const offer = await originalCreateOffer(...offerArgs)
+          return {
+            ...offer,
+            sdp: sanitizeSdp(offer.sdp)
+          }
+        }, 'createOffer')
 
-        wrapPeerConnection.prototype = OriginalRTCPeerConnection.prototype
-        defineValue(window, 'RTCPeerConnection', wrapPeerConnection)
-      } catch (_) {}
+        pc.createAnswer = markNative(async (...answerArgs) => {
+          const answer = await originalCreateAnswer(...answerArgs)
+          return {
+            ...answer,
+            sdp: sanitizeSdp(answer.sdp)
+          }
+        }, 'createAnswer')
+
+        return pc
+      }, 'RTCPeerConnection')
+
+      wrapPeerConnection.prototype = OriginalRTCPeerConnection.prototype
+      defineValue(window, 'RTCPeerConnection', wrapPeerConnection)
     }
 
     /**
@@ -435,49 +434,47 @@
      * 这本身是可检测特征，回退为合理的默认设备列表
      */
     const patchMediaDevices = () => {
-      try {
-        if (!navigator.mediaDevices) {
-          return
-        }
+      if (!navigator.mediaDevices) {
+        return
+      }
 
-        if (typeof navigator.mediaDevices.enumerateDevices === 'function') {
-          const originalEnumerateDevices = navigator.mediaDevices.enumerateDevices.bind(
-            navigator.mediaDevices
-          )
+      if (typeof navigator.mediaDevices.enumerateDevices === 'function') {
+        const originalEnumerateDevices = navigator.mediaDevices.enumerateDevices.bind(
+          navigator.mediaDevices
+        )
 
-          defineValue(
-            navigator.mediaDevices,
-            'enumerateDevices',
-            markNative(async () => {
-              const devices = await originalEnumerateDevices()
-              if (Array.isArray(devices) && devices.length > 0) {
-                return devices
-              }
+        defineValue(
+          navigator.mediaDevices,
+          'enumerateDevices',
+          markNative(async () => {
+            const devices = await originalEnumerateDevices()
+            if (Array.isArray(devices) && devices.length > 0) {
+              return devices
+            }
 
-              return [
-                {
-                  deviceId: 'default',
-                  groupId: 'default',
-                  kind: 'audioinput',
-                  label: 'Default Audio Input',
-                  toJSON() {
-                    return this
-                  }
-                },
-                {
-                  deviceId: 'default',
-                  groupId: 'default',
-                  kind: 'videoinput',
-                  label: 'Default Camera',
-                  toJSON() {
-                    return this
-                  }
+            return [
+              {
+                deviceId: 'default',
+                groupId: 'default',
+                kind: 'audioinput',
+                label: 'Default Audio Input',
+                toJSON() {
+                  return this
                 }
-              ]
-            }, 'enumerateDevices')
-          )
-        }
-      } catch (_) {}
+              },
+              {
+                deviceId: 'default',
+                groupId: 'default',
+                kind: 'videoinput',
+                label: 'Default Camera',
+                toJSON() {
+                  return this
+                }
+              }
+            ]
+          }, 'enumerateDevices')
+        )
+      }
     }
 
     /**
@@ -485,63 +482,55 @@
      * 返回一致的 PermissionStatus 形状，其余走原始实现
      */
     const patchPermissions = () => {
-      try {
-        if (!navigator.permissions || typeof navigator.permissions.query !== 'function') {
-          return
-        }
+      if (!navigator.permissions || typeof navigator.permissions.query !== 'function') {
+        return
+      }
 
-        const originalQuery = navigator.permissions.query.bind(navigator.permissions)
-        const allowedNames = new Set([
-          'notifications',
-          'camera',
-          'microphone',
-          'geolocation',
-          'clipboard-read',
-          'clipboard-write'
-        ])
+      const originalQuery = navigator.permissions.query.bind(navigator.permissions)
+      const allowedNames = new Set([
+        'notifications',
+        'camera',
+        'microphone',
+        'geolocation',
+        'clipboard-read',
+        'clipboard-write'
+      ])
 
-        defineValue(
-          navigator.permissions,
-          'query',
-          markNative((parameters) => {
-            if (parameters && allowedNames.has(parameters.name)) {
-              return Promise.resolve({
-                state: parameters.name === 'notifications' ? Notification.permission : 'prompt',
-                onchange: null
-              })
-            }
+      defineValue(
+        navigator.permissions,
+        'query',
+        markNative((parameters) => {
+          if (parameters && allowedNames.has(parameters.name)) {
+            return Promise.resolve({
+              state: parameters.name === 'notifications' ? Notification.permission : 'prompt',
+              onchange: null
+            })
+          }
 
-            return originalQuery(parameters)
-          }, 'query')
-        )
-      } catch (_) {}
+          return originalQuery(parameters)
+        }, 'query')
+      )
     }
 
     /**
      * 隐藏 WebKit 特有 API（window.webkit / ApplePaySession），避免暴露 WKWebView
      */
     const hideWebKitIndicators = () => {
-      try {
-        if ('webkit' in window) {
-          defineGetter(window, 'webkit', () => undefined)
-        }
-      } catch (_) {}
+      if ('webkit' in window) {
+        defineGetter(window, 'webkit', () => undefined)
+      }
 
-      try {
-        if ('ApplePaySession' in window) {
-          defineGetter(window, 'ApplePaySession', () => undefined)
-        }
-      } catch (_) {}
+      if ('ApplePaySession' in window) {
+        defineGetter(window, 'ApplePaySession', () => undefined)
+      }
     }
 
     // 清理 Selenium / ChromeDriver 注入的 cdc_ 变量痕迹
-    try {
-      for (const key in window) {
-        if (key.startsWith('cdc_')) {
-          delete window[key]
-        }
+    for (const key in window) {
+      if (key.startsWith('cdc_')) {
+        delete window[key]
       }
-    } catch (_) {}
+    }
 
     // —— 基础 navigator 指纹：UA、平台、硬件、语言等 ——
     patchTarget('webdriver', () => false)
@@ -559,76 +548,64 @@
     patchTarget('vendorSub', () => '')
 
     // —— Chrome 插件与 Client Hints 模拟 ——
-    try {
-      const { pluginArray, mimeTypes } = buildChromePlugins()
-      patchTarget('plugins', () => pluginArray)
-      patchTarget('mimeTypes', () => mimeTypes)
-    } catch (_) {}
+    const { pluginArray, mimeTypes } = buildChromePlugins()
+    patchTarget('plugins', () => pluginArray)
+    patchTarget('mimeTypes', () => mimeTypes)
 
     // navigator.userAgentData（Client Hints）：Chrome 独有，缺失即暴露 WebView
-    try {
-      const uaData = {
-        brands: BRANDS,
-        mobile: false,
-        platform: 'macOS',
-        getHighEntropyValues: markNative(
-          async () => ({
-            brands: BRANDS,
-            mobile: false,
-            platform: 'macOS',
-            architecture: 'x86',
-            bitness: '64',
-            model: '',
-            platformVersion: '14.0.0',
-            uaFullVersion: `${CHROME_MAJOR}.0.0.0`,
-            fullVersionList: BRANDS
-          }),
-          'getHighEntropyValues'
-        ),
-        toJSON: markNative(
-          () => ({
-            brands: BRANDS,
-            mobile: false,
-            platform: 'macOS'
-          }),
-          'toJSON'
-        )
-      }
+    const uaData = {
+      brands: BRANDS,
+      mobile: false,
+      platform: 'macOS',
+      getHighEntropyValues: markNative(
+        async () => ({
+          brands: BRANDS,
+          mobile: false,
+          platform: 'macOS',
+          architecture: 'x86',
+          bitness: '64',
+          model: '',
+          platformVersion: '14.0.0',
+          uaFullVersion: `${CHROME_MAJOR}.0.0.0`,
+          fullVersionList: BRANDS
+        }),
+        'getHighEntropyValues'
+      ),
+      toJSON: markNative(
+        () => ({
+          brands: BRANDS,
+          mobile: false,
+          platform: 'macOS'
+        }),
+        'toJSON'
+      )
+    }
 
-      patchTarget('userAgentData', () => uaData)
-    } catch (_) {}
+    patchTarget('userAgentData', () => uaData)
 
     // NetworkInformation：Chrome 存在此 API，WebView 未必有
-    try {
-      const connection = {
-        downlink: 10,
-        effectiveType: '4g',
-        onchange: null,
-        rtt: 50,
-        saveData: false,
-        type: 'wifi'
-      }
-      patchTarget('connection', () => connection)
-    } catch (_) {}
+    const connection = {
+      downlink: 10,
+      effectiveType: '4g',
+      onchange: null,
+      rtt: 50,
+      saveData: false,
+      type: 'wifi'
+    }
+    patchTarget('connection', () => connection)
 
     // 固定同一实例：window.chrome 每次访问返回新对象会暴露 chrome === chrome 为 false
     const chromeObject = buildChromeObject()
-    try {
-      defineGetter(window, 'chrome', () => chromeObject)
-    } catch (_) {}
+    defineGetter(window, 'chrome', () => chromeObject)
 
     patchPermissions()
 
     // 窗口外观尺寸与视口对齐；色深与 Chrome 桌面端保持一致
-    try {
-      defineGetter(window, 'outerWidth', () => window.innerWidth)
-      defineGetter(window, 'outerHeight', () => window.innerHeight + 28)
-    } catch (_) {}
+    defineGetter(window, 'outerWidth', () => window.innerWidth)
+    defineGetter(window, 'outerHeight', () => window.innerHeight + 28)
 
-    try {
-      defineGetter(screen, 'colorDepth', () => 24)
-      defineGetter(screen, 'pixelDepth', () => 24)
-    } catch (_) {}
+    defineGetter(screen, 'colorDepth', () => 24)
+    defineGetter(screen, 'pixelDepth', () => 24)
 
     if (isGoogleSurface) {
       patchTarget('cookieEnabled', () => true)
@@ -646,41 +623,39 @@
     /**
      * 调试快照：输出当前伪装状态，便于在控制台核对补丁是否生效
      */
-    try {
-      defineValue(
-        window,
-        '__CHATHUB_STEALTH_SNAPSHOT__',
-        markNative(
-          () => ({
-            host: hostname,
-            googleSurface: isGoogleSurface,
-            openaiSurface: isOpenAISurface,
-            webdriver: navigator.webdriver,
-            userAgent: navigator.userAgent,
-            languages: navigator.languages,
-            platform: navigator.platform,
-            vendor: navigator.vendor,
-            hardwareConcurrency: navigator.hardwareConcurrency,
-            deviceMemory: navigator.deviceMemory,
-            maxTouchPoints: navigator.maxTouchPoints,
-            pdfViewerEnabled: navigator.pdfViewerEnabled,
-            pluginsLength: navigator.plugins ? navigator.plugins.length : 0,
-            mimeTypesLength: navigator.mimeTypes ? navigator.mimeTypes.length : 0,
-            hasChrome: !!window.chrome,
-            hasWebkit: 'webkit' in window,
-            hasUserAgentData: !!navigator.userAgentData,
-            userAgentData: navigator.userAgentData
-              ? {
-                  brands: navigator.userAgentData.brands,
-                  mobile: navigator.userAgentData.mobile,
-                  platform: navigator.userAgentData.platform
-                }
-              : null
-          }),
-          '__CHATHUB_STEALTH_SNAPSHOT__'
-        )
+    defineValue(
+      window,
+      '__CHATHUB_STEALTH_SNAPSHOT__',
+      markNative(
+        () => ({
+          host: hostname,
+          googleSurface: isGoogleSurface,
+          openaiSurface: isOpenAISurface,
+          webdriver: navigator.webdriver,
+          userAgent: navigator.userAgent,
+          languages: navigator.languages,
+          platform: navigator.platform,
+          vendor: navigator.vendor,
+          hardwareConcurrency: navigator.hardwareConcurrency,
+          deviceMemory: navigator.deviceMemory,
+          maxTouchPoints: navigator.maxTouchPoints,
+          pdfViewerEnabled: navigator.pdfViewerEnabled,
+          pluginsLength: navigator.plugins ? navigator.plugins.length : 0,
+          mimeTypesLength: navigator.mimeTypes ? navigator.mimeTypes.length : 0,
+          hasChrome: !!window.chrome,
+          hasWebkit: 'webkit' in window,
+          hasUserAgentData: !!navigator.userAgentData,
+          userAgentData: navigator.userAgentData
+            ? {
+                brands: navigator.userAgentData.brands,
+                mobile: navigator.userAgentData.mobile,
+                platform: navigator.userAgentData.platform
+              }
+            : null
+        }),
+        '__CHATHUB_STEALTH_SNAPSHOT__'
       )
-    } catch (_) {}
+    )
   }
 
   /**
@@ -699,12 +674,14 @@
 
     try {
       const script = document.createElement('script')
-      script.textContent = `;(${runStealthPatches.toString()})()`
+      script.textContent = `;(${runStealthPatches.toString()})(${JSON.stringify(injectedUserAgent)})`
       mountPoint.appendChild(script)
       script.remove()
-    } catch (_) {}
+    } catch {
+      // 目标站点启用 Trusted Types 或严格 CSP 时，写入内联 script 会抛 TypeError/SecurityError
+    }
   }
 
-  runStealthPatches()
+  runStealthPatches(injectedUserAgent)
   injectIntoPageContext()
 })()

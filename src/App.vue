@@ -105,13 +105,6 @@ onMounted(async () => {
   }
 
   cleanupFns.push(
-    await listen('login_success', (event: Event<Record<string, unknown>>) => {
-      const userInfo = event.payload
-      console.log('[OAuth] 登录成功:', userInfo)
-    })
-  )
-
-  cleanupFns.push(
     await listen('login_error', (event: Event<string>) => {
       console.error('[OAuth] 登录失败:', event.payload)
     })
